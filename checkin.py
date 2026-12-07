@@ -646,14 +646,17 @@ async def check_in_account(
 			return False, None, None, None
 	else:
 		user_cookies = parse_cookies(account.cookies)
-		if not user_cookies:
+		has_token_auth = bool(account.authorization or account.refresh_token)
+		if not user_cookies and not has_token_auth:
 			print(f'[FAILED] {account_name}: Invalid configuration format')
 			return False, None, None, None
 		all_cookies = await prepare_cookies(account_name, provider_config, user_cookies)
-		auth_method = 'session cookies'
+		auth_method = 'access token' if has_token_auth and not user_cookies else 'session cookies'
 
-	if not all_cookies:
+	if not all_cookies and not (account.authorization or account.refresh_token):
 		return False, None, None, None
+	if all_cookies is None:
+		all_cookies = {}
 
 	print(f'[AUTH] {account_name}: Using auth method -> {auth_method}')
 
