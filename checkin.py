@@ -294,6 +294,7 @@ def get_user_info(client, headers, user_info_url: str):
 					'used_quota': used_quota,
 					'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
 				}
+		debug_print(f'[DEBUG] User info response: HTTP {response.status_code}, body={response.text[:200]!r}')
 		return {'success': False, 'error': f'Failed to get user info: HTTP {response.status_code}'}
 	except Exception as e:
 		return {'success': False, 'error': f'Failed to get user info: {str(e)[:50]}...'}
@@ -337,6 +338,7 @@ def get_checkin_status(account_name: str, client, headers: dict, checkin_url: st
 		print(f'[INFO] {account_name}: Check-in status endpoint is not available, skipping pre-check')
 		return None, None
 	if response.status_code in (401, 403):
+		debug_print(f'[DEBUG] Check-in status response: HTTP {response.status_code}, body={response.text[:200]!r}')
 		return None, f'Check-in status authentication failed: HTTP {response.status_code}'
 	if response.status_code != 200:
 		return None, f'Failed to get check-in status: HTTP {response.status_code}'
@@ -602,6 +604,7 @@ def run_check_in_requests(
 
 		with httpx.Client(**client_kwargs) as client:
 			client.cookies.update(all_cookies)
+			debug_print(f'[DEBUG] {account_name}: cookie names={sorted(all_cookies)}')
 
 			headers = {
 				'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36',
