@@ -10,7 +10,7 @@ jobs:
         env:
           ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS }}
         run: |
-          python3 -m pip install --quiet httpx
+          python3 -m pip install --quiet "httpx[http2]"
           python3 - <<'PY'
           import gzip, json, os, urllib.request, urllib.error, httpx
           accounts=json.loads(os.environ['ANYROUTER_ACCOUNTS'])
@@ -47,8 +47,8 @@ jobs:
           for path in ['/api/user/self','/api/user/checkin?month=2026-12']:
               req=urllib.request.Request(base+path,headers=headers)
               try:
-                  with urllib.request.urlopen(req,timeout=20) as r: status=r.status; body=decode(r.read(2000))
-              except urllib.error.HTTPError as e: status=e.code; body=decode(e.read(2000))
+                  with urllib.request.urlopen(req,timeout=20) as r: status=r.status; body=decode(r.read())
+              except urllib.error.HTTPError as e: status=e.code; body=decode(e.read())
               except Exception as e: status='ERR'; body=type(e).__name__
               print('urllib',path,'HTTP',status,json.dumps(summary(body),ensure_ascii=False))
           exact_headers={'User-Agent':ua,'Accept':'application/json, text/plain, */*','Accept-Language':'zh-CN,zh;q=0.9,en;q=0.8','Accept-Encoding':'gzip, deflate, br, zstd','Referer':base,'Origin':base,'Connection':'keep-alive','Sec-Fetch-Dest':'empty','Sec-Fetch-Mode':'cors','Sec-Fetch-Site':'same-origin','new-api-user':api_user}
