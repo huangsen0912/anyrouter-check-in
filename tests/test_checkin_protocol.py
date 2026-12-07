@@ -1,10 +1,33 @@
+import json
 from typing import Literal
 
 import httpx
 import pytest
 
 from checkin import execute_check_in, execute_newapi_checkin, resolve_auth_headers
-from utils.config import AccountConfig, AppConfig, ProviderConfig
+from utils.config import AccountConfig, AppConfig, ProviderConfig, load_accounts_config
+
+
+@pytest.mark.parametrize(
+	'account',
+	[
+		{'name': '主账号', 'authorization': 'Bearer eyJ.test.sig', 'api_user': '60366'},
+		{'name': '主账号', 'authorization': 'eyJ.test.sig'},
+		{'name': '主账号', 'access_token': 'eyJ.test.sig', 'api_user': '60366'},
+		{'name': '主账号', 'refresh_token': 'refresh-value', 'api_user': '60366'},
+		{'name': '主账号', 'new_api_refresh': 'refresh-value'},
+	],
+)
+def test_load_accounts_config_accepts_token_credentials(monkeypatch, account):
+	monkeypatch.setenv('ANYROUTER_ACCOUNTS', json.dumps([account], ensure_ascii=False))
+	accounts = load_accounts_config()
+	assert accounts is not None and len(accounts) == 1
+	assert accounts[0].authorization or accounts[0].refresh_token
+
+
+def test_load_accounts_config_rejects_account_without_credentials(monkeypatch):
+	monkeypatch.setenv('ANYROUTER_ACCOUNTS', json.dumps([{'name': '空账号', 'api_user': '60366'}]))
+	assert load_accounts_config() is None
 
 
 def make_provider(
