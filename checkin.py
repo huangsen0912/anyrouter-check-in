@@ -339,6 +339,7 @@ def debug_probe_auth(client, headers: dict, base_url: str, session_token: str | 
 			debug_print(f'[DEBUG] Authorization {label}: ERROR {type(e).__name__}')
 
 	refresh_headers = {**headers, 'Content-Type': 'application/json'}
+	client.cookies.set('new_api_refresh', session_token)
 	try:
 		response = client.post(f'{base_url}/api/user/auth/refresh', headers=refresh_headers, content='', timeout=30)
 		debug_print(f'[DEBUG] auth/refresh: HTTP {response.status_code}, {_debug_json_summary(response)}')
