@@ -232,7 +232,8 @@
 
 - `domain` (必需)：服务商的域名
 - `login_path` (可选)：登录页面路径，默认为 `/login`（仅在 `bypass_method` 为 `"waf_cookies"` 时使用）
-- `sign_in_path` (可选)：签到 API 路径，默认为 `/api/user/sign_in`
+- `sign_in_path` (可选)：签到 API 路径，`legacy` 模式默认为 `/api/user/sign_in`，`newapi` 模式应设为 `/api/user/checkin`
+- `checkin_protocol` (可选)：签到协议，`newapi`（先 `GET` 查状态，已签到则跳过 `POST`，`POST` 404 自动回退 `/api/user/sign_in`）或 `legacy`（直接 `POST`），默认为 `legacy`
 - `user_info_path` (可选)：用户信息 API 路径，默认为 `/api/user/self`
 - `api_user_key` (可选)：API 用户标识请求头名称，默认为 `new-api-user`
 - `bypass_method` (可选)：WAF 绕过方法
@@ -259,7 +260,8 @@
 
 - `anyrouter`：
   - `bypass_method: "waf_cookies"`（需要先获取 WAF cookies，然后执行签到）
-  - `sign_in_path: "/api/user/sign_in"`
+  - `sign_in_path: "/api/user/checkin"`
+  - `checkin_protocol: "newapi"`（先查询 `checked_in_today`，已签到不重复提交；新接口 404 时回退旧 `/api/user/sign_in`）
 - `agentrouter`：
   - `bypass_method: "waf_cookies"`（需要获取 `acw_tc`）
   - `sign_in_path: null`（查询用户信息时自动签到）

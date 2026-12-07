@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import sys
+from dataclasses import dataclass
 from datetime import datetime
 
 if hasattr(sys.stdout, 'reconfigure'):
@@ -16,7 +17,6 @@ if hasattr(sys.stderr, 'reconfigure'):
 	sys.stderr.reconfigure(line_buffering=True)
 
 import httpx
-from cloakbrowser import launch_async
 from dotenv import load_dotenv
 
 from utils.browser import (
@@ -41,6 +41,47 @@ from utils.proxy import get_playwright_proxy, get_proxy_server
 load_dotenv()
 
 BALANCE_HASH_FILE = 'balance_hash.txt'
+LEGACY_SIGN_IN_PATH = '/api/user/sign_in'
+ALREADY_CHECKED_KEYWORDS = (
+	'已经签到',
+	'已签到',
+	'重复签到',
+	'already checked',
+	'already signed',
+	'checked in today',
+)
+
+
+@dataclass
+class CheckinOutcome:
+	"""签到结果，quota_awarded 已换算为美元。"""
+
+	success: bool
+	already_checked: bool = False
+	quota_awarded: float | None = None
+	checkin_date: str | None = None
+	protocol: str = 'newapi'
+	message: str | None = None
+
+
+def _parse_json_response(response) -> dict | None:
+	try:
+		payload = response.json()
+	except (json.JSONDecodeError, ValueError):
+		return None
+	return payload if isinstance(payload, dict) else None
+
+
+def _is_already_checked_message(message: str) -> bool:
+	normalized = message.lower()
+	return any(keyword in normalized for keyword in ALREADY_CHECKED_KEYWORDS)
+
+
+def _parse_quota_awarded(value) -> float | None:
+	try:
+		return round(float(value) / 500000, 2)
+	except (TypeError, ValueError):
+		return None
 
 
 def load_balance_hash():
@@ -95,6 +136,8 @@ async def get_waf_cookies_with_browser(
 	use_proxy: bool = False,
 ):
 	"""使用浏览器获取 WAF cookies"""
+	from cloakbrowser import launch_async
+
 	print(f'[PROCESSING] {account_name}: Starting browser to get WAF cookies...')
 
 	launch_kwargs: dict = {'headless': True}
@@ -277,42 +320,169 @@ async def prepare_cookies(account_name: str, provider_config, user_cookies: dict
 	return {**waf_cookies, **user_cookies}
 
 
-def execute_check_in(client, account_name: str, provider_config, headers: dict):
-	"""执行签到请求"""
-	print(f'[NETWORK] {account_name}: Executing check-in')
+def get_checkin_status(account_name: str, client, headers: dict, checkin_url: str) -> tuple[dict | None, str | None]:
+	"""查询 new-api 月度签到状态；接口不存在或格式不符时继续提交。"""
+	try:
+		response = client.get(
+			checkin_url,
+			params={'month': datetime.now().strftime('%Y-%m')},
+			headers=headers,
+			timeout=30,
+		)
+	except Exception as e:
+		print(f'[WARN] {account_name}: Check-in status request failed: {e}')
+		return None, None
+
+	if response.status_code in (404, 405):
+		print(f'[INFO] {account_name}: Check-in status endpoint is not available, skipping pre-check')
+		return None, None
+	if response.status_code in (401, 403):
+		return None, f'Check-in status authentication failed: HTTP {response.status_code}'
+	if response.status_code != 200:
+		return None, f'Failed to get check-in status: HTTP {response.status_code}'
+
+	payload = _parse_json_response(response)
+	if not payload:
+		print(f'[INFO] {account_name}: Check-in status response is not valid JSON, skipping pre-check')
+		return None, None
+	if payload.get('success') is False:
+		return None, str(payload.get('message') or payload.get('msg') or '签到功能未启用')
+
+	data = payload.get('data')
+	if payload.get('success') is not True or not isinstance(data, dict):
+		print(f'[INFO] {account_name}: Check-in status response has an unsupported format, skipping pre-check')
+		return None, None
+	return data, None
+
+
+def execute_legacy_checkin(
+	client,
+	account_name: str,
+	provider_config,
+	headers: dict,
+	*,
+	sign_in_path: str | None = None,
+) -> CheckinOutcome:
+	"""兼容旧版 /api/user/sign_in 签到接口。"""
+	print(f'[NETWORK] {account_name}: Executing legacy check-in')
 
 	checkin_headers = headers.copy()
 	checkin_headers.update({'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'})
 
-	sign_in_url = f'{provider_config.domain}{provider_config.sign_in_path}'
-	response = client.post(sign_in_url, headers=checkin_headers, timeout=30)
+	path = sign_in_path or provider_config.sign_in_path or LEGACY_SIGN_IN_PATH
+	sign_in_url = f'{provider_config.domain}{path}'
+	try:
+		response = client.post(sign_in_url, headers=checkin_headers, timeout=30)
+	except Exception as e:
+		print(f'[FAILED] {account_name}: Check-in request error: {e}')
+		return CheckinOutcome(False, protocol='legacy', message=str(e)[:100])
 
 	print(f'[RESPONSE] {account_name}: Response status code {response.status_code}')
-
-	if response.status_code == 200:
-		try:
-			result = response.json()
-			if result.get('ret') == 1 or result.get('code') == 0 or result.get('success'):
-				print(f'[SUCCESS] {account_name}: Check-in successful!')
-				return True
-			else:
-				error_msg = result.get('msg', result.get('message', 'Unknown error'))
-				already_checked_keywords = ['已经签到', '已签到', '重复签到', 'already checked', 'already signed']
-				if any(keyword in error_msg.lower() for keyword in already_checked_keywords):
-					print(f'[SUCCESS] {account_name}: Already checked in today')
-					return True
-				print(f'[FAILED] {account_name}: Check-in failed - {error_msg}')
-				return False
-		except json.JSONDecodeError:
-			if 'success' in response.text.lower():
-				print(f'[SUCCESS] {account_name}: Check-in successful!')
-				return True
-			else:
-				print(f'[FAILED] {account_name}: Check-in failed - Invalid response format')
-				return False
-	else:
+	if response.status_code != 200:
 		print(f'[FAILED] {account_name}: Check-in failed - HTTP {response.status_code}')
-		return False
+		return CheckinOutcome(False, protocol='legacy', message=f'HTTP {response.status_code}')
+
+	result = _parse_json_response(response)
+	if result is None:
+		if 'success' in response.text.lower():
+			print(f'[SUCCESS] {account_name}: Check-in successful!')
+			return CheckinOutcome(True, protocol='legacy')
+		print(f'[FAILED] {account_name}: Check-in failed - Invalid response format')
+		return CheckinOutcome(False, protocol='legacy', message='Invalid response format')
+
+	if result.get('ret') == 1 or result.get('code') == 0 or result.get('success'):
+		print(f'[SUCCESS] {account_name}: Check-in successful!')
+		return CheckinOutcome(True, protocol='legacy')
+
+	error_msg = str(result.get('msg') or result.get('message') or 'Unknown error')
+	if _is_already_checked_message(error_msg):
+		print(f'[SUCCESS] {account_name}: Already checked in today')
+		return CheckinOutcome(True, already_checked=True, protocol='legacy', message=error_msg)
+	print(f'[FAILED] {account_name}: Check-in failed - {error_msg}')
+	return CheckinOutcome(False, protocol='legacy', message=error_msg)
+
+
+def execute_newapi_checkin(client, account_name: str, provider_config, headers: dict) -> CheckinOutcome:
+	"""执行 new-api 标准签到：状态预检、已签到跳过、无 body 提交。"""
+	if not provider_config.sign_in_path:
+		return CheckinOutcome(False, protocol='newapi', message='Check-in path is not configured')
+
+	checkin_url = f'{provider_config.domain}{provider_config.sign_in_path}'
+	status_data, status_error = get_checkin_status(account_name, client, headers, checkin_url)
+	if status_error:
+		print(f'[FAILED] {account_name}: {status_error}')
+		return CheckinOutcome(False, protocol='newapi', message=status_error)
+
+	if status_data is not None:
+		if status_data.get('enabled') is False:
+			message = '签到功能未启用'
+			print(f'[FAILED] {account_name}: {message}')
+			return CheckinOutcome(False, protocol='newapi', message=message)
+		stats = status_data.get('stats')
+		if isinstance(stats, dict) and stats.get('checked_in_today') is True:
+			print(f'[SUCCESS] {account_name}: Already checked in today, skipping POST')
+			return CheckinOutcome(True, already_checked=True, protocol='newapi', message='今日已签到')
+
+	checkin_headers = headers.copy()
+	checkin_headers.update({'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'})
+
+	print(f'[NETWORK] {account_name}: Executing new-api check-in')
+	try:
+		response = client.post(checkin_url, headers=checkin_headers, timeout=30)
+	except Exception as e:
+		print(f'[FAILED] {account_name}: Check-in request error: {e}')
+		return CheckinOutcome(False, protocol='newapi', message=str(e)[:100])
+
+	print(f'[RESPONSE] {account_name}: Response status code {response.status_code}')
+	if response.status_code in (404, 405):
+		print(f'[WARN] {account_name}: New-api check-in endpoint is not available, falling back to legacy sign_in')
+		return execute_legacy_checkin(client, account_name, provider_config, headers, sign_in_path=LEGACY_SIGN_IN_PATH)
+	if response.status_code != 200:
+		print(f'[FAILED] {account_name}: Check-in failed - HTTP {response.status_code}')
+		return CheckinOutcome(False, protocol='newapi', message=f'HTTP {response.status_code}')
+
+	payload = _parse_json_response(response)
+	if payload is None:
+		if 'success' in response.text.lower():
+			print(f'[SUCCESS] {account_name}: Check-in successful!')
+			return CheckinOutcome(True, protocol='newapi')
+		print(f'[FAILED] {account_name}: Check-in failed - Invalid response format')
+		return CheckinOutcome(False, protocol='newapi', message='Invalid response format')
+
+	message = str(payload.get('message') or payload.get('msg') or '')
+	if payload.get('success') is True:
+		data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
+		quota_awarded = _parse_quota_awarded(data.get('quota_awarded'))
+		raw_date = data.get('checkin_date')
+		checkin_date = str(raw_date) if raw_date else None
+		reward_text = f', reward=${quota_awarded:.2f}' if quota_awarded is not None else ''
+		print(f'[SUCCESS] {account_name}: Check-in successful{reward_text}!')
+		return CheckinOutcome(
+			True,
+			quota_awarded=quota_awarded,
+			checkin_date=checkin_date,
+			protocol='newapi',
+			message=message,
+		)
+
+	# 部分 fork 即使使用新路径，也仍返回旧版 ret/code 结构。
+	if payload.get('ret') == 1 or payload.get('code') == 0:
+		print(f'[SUCCESS] {account_name}: Check-in successful!')
+		return CheckinOutcome(True, protocol='newapi', message=message)
+
+	if _is_already_checked_message(message):
+		print(f'[SUCCESS] {account_name}: Already checked in today')
+		return CheckinOutcome(True, already_checked=True, protocol='newapi', message=message)
+
+	print(f'[FAILED] {account_name}: Check-in failed - {message or "Unknown error"}')
+	return CheckinOutcome(False, protocol='newapi', message=message or 'Unknown error')
+
+
+def execute_check_in(client, account_name: str, provider_config, headers: dict) -> CheckinOutcome:
+	"""按 provider 配置选择 new-api 或 legacy 签到协议。"""
+	if provider_config.checkin_protocol == 'newapi' and provider_config.sign_in_path:
+		return execute_newapi_checkin(client, account_name, provider_config, headers)
+	return execute_legacy_checkin(client, account_name, provider_config, headers)
 
 
 def format_check_in_notification(detail: dict) -> str:
@@ -350,7 +520,9 @@ def format_check_in_notification(detail: dict) -> str:
 	return '\n'.join(lines)
 
 
-async def check_in_account(account: AccountConfig, account_index: int, app_config: AppConfig):
+async def check_in_account(
+	account: AccountConfig, account_index: int, app_config: AppConfig
+) -> tuple[bool, dict | None, dict | None, CheckinOutcome | None]:
 	"""为单个账号执行签到操作"""
 	account_name = account.get_display_name(account_index)
 	print(f'\n[PROCESSING] Starting to process {account_name}')
@@ -358,7 +530,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 	provider_config = app_config.get_provider(account.provider)
 	if not provider_config:
 		print(f'[FAILED] {account_name}: Provider "{account.provider}" not found in configuration')
-		return False, None, None
+		return False, None, None, None
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
 
@@ -382,17 +554,17 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 			auth_method = 'email/password'
 		else:
 			print(f'[FAILED] {account_name}: Email/password login failed, will not use stale session cookies')
-			return False, None, None
+			return False, None, None, None
 	else:
 		user_cookies = parse_cookies(account.cookies)
 		if not user_cookies:
 			print(f'[FAILED] {account_name}: Invalid configuration format')
-			return False, None, None
+			return False, None, None, None
 		all_cookies = await prepare_cookies(account_name, provider_config, user_cookies)
 		auth_method = 'session cookies'
 
 	if not all_cookies:
-		return False, None, None
+		return False, None, None, None
 
 	print(f'[AUTH] {account_name}: Using auth method -> {auth_method}')
 
@@ -414,7 +586,7 @@ def run_check_in_requests(
 	*,
 	api_user_override: str | None = None,
 	use_proxy: bool = False,
-) -> tuple[bool, dict | None, dict | None]:
+) -> tuple[bool, dict | None, dict | None, CheckinOutcome | None]:
 	"""执行 HTTP 签到请求（同步，避免在 async 上下文中使用阻塞 httpx）。"""
 	try:
 		client_kwargs: dict = {'http2': True, 'timeout': 30.0}
@@ -456,21 +628,21 @@ def run_check_in_requests(
 				print(user_info_before.get('error', 'Unknown error'))
 
 			if provider_config.needs_manual_check_in():
-				success = execute_check_in(client, account_name, provider_config, headers)
+				outcome = execute_check_in(client, account_name, provider_config, headers)
 				user_info_after = get_user_info(client, headers, user_info_url)
-				return success, user_info_before, user_info_after
+				return outcome.success, user_info_before, user_info_after, outcome
 
 			user_info_after = get_user_info(client, headers, user_info_url)
 			if user_info_after and user_info_after.get('success'):
 				print(f'[INFO] {account_name}: Check-in completed automatically (triggered by user info request)')
-				return True, user_info_before, user_info_after
+				return True, user_info_before, user_info_after, None
 			error = user_info_after.get('error', 'Unknown error') if user_info_after else 'Unknown error'
 			print(f'[FAILED] {account_name}: Auto check-in failed - {error}')
-			return False, user_info_before, user_info_after
+			return False, user_info_before, user_info_after, None
 
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Error occurred during check-in process - {str(e)[:50]}...')
-		return False, None, None
+		return False, None, None, None
 
 
 async def main():
@@ -516,7 +688,7 @@ async def main():
 	for i, account in enumerate(accounts):
 		account_key = f'account_{i + 1}'
 		try:
-			success, user_info_before, user_info_after = await check_in_account(account, i, app_config)
+			success, user_info_before, user_info_after, checkin_outcome = await check_in_account(account, i, app_config)
 			if success:
 				success_count += 1
 
@@ -542,7 +714,10 @@ async def main():
 					total_before = before_quota + before_used
 					total_after = after_quota + after_used
 
-					check_in_reward = total_after - total_before
+					if checkin_outcome and checkin_outcome.quota_awarded is not None:
+						check_in_reward = checkin_outcome.quota_awarded
+					else:
+						check_in_reward = total_after - total_before
 					usage_increase = after_used - before_used
 					balance_change = after_quota - before_quota
 
