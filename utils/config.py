@@ -158,6 +158,8 @@ class AccountConfig:
 	name: str | None = None
 	email: str | None = None
 	password: str | None = None
+	authorization: str | None = None
+	refresh_token: str | None = None
 
 	@classmethod
 	def from_dict(cls, data: dict, index: int) -> 'AccountConfig':
@@ -172,6 +174,8 @@ class AccountConfig:
 			name=name if name else None,
 			email=data.get('email'),
 			password=data.get('password'),
+			authorization=data.get('authorization') or data.get('access_token'),
+			refresh_token=data.get('refresh_token') or data.get('new_api_refresh'),
 		)
 
 	def has_login_credentials(self) -> bool:

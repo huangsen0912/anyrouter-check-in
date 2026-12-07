@@ -321,40 +321,70 @@ def _debug_json_summary(response) -> dict:
 	return summary
 
 
-def debug_probe_auth(client, headers: dict, base_url: str, session_token: str | None) -> None:
-	"""调试模式下探测新版 new-api 的 Authorization / refresh 鉴权路径。"""
-	if not is_debug_enabled() or not session_token:
-		return
+def _normalize_authorization(value: str) -> str:
+	"""把用户配置的令牌统一成 Bearer 形式。"""
+	value = value.strip()
+	if value.lower().startswith('bearer '):
+		return value
+	return f'Bearer {value}'
 
-	debug_print('[DEBUG] Probing Authorization variants')
-	for label, auth_value in (
-		('raw-session', session_token),
-		('bearer-session', f'Bearer {session_token}'),
-	):
-		probe_headers = {**headers, 'Authorization': auth_value}
-		try:
-			response = client.get(f'{base_url}/api/user/self', headers=probe_headers, timeout=30)
-			debug_print(f'[DEBUG] Authorization {label}: {_debug_json_summary(response)}')
-		except Exception as e:
-			debug_print(f'[DEBUG] Authorization {label}: ERROR {type(e).__name__}')
 
+def refresh_dashboard_access_token(client, headers: dict, domain: str, refresh_cookie: str) -> str | None:
+	"""使用 new_api_refresh Cookie 换取新版 new-api dashboard access token。"""
+	client.cookies.set('new_api_refresh', refresh_cookie)
 	refresh_headers = {**headers, 'Content-Type': 'application/json'}
-	client.cookies.set('new_api_refresh', session_token)
 	try:
-		response = client.post(f'{base_url}/api/user/auth/refresh', headers=refresh_headers, content='', timeout=30)
-		debug_print(f'[DEBUG] auth/refresh: HTTP {response.status_code}, {_debug_json_summary(response)}')
-		access_token = None
-		try:
-			data = response.json().get('data')
-			access_token = data.get('access_token') if isinstance(data, dict) else None
-		except Exception:
-			pass
-		if access_token:
-			probe_headers = {**headers, 'Authorization': f'Bearer {access_token}'}
-			verified = client.get(f'{base_url}/api/user/self', headers=probe_headers, timeout=30)
-			debug_print(f'[DEBUG] refreshed access token: HTTP {verified.status_code}, {_debug_json_summary(verified)}')
+		response = client.post(f'{domain}/api/user/auth/refresh', headers=refresh_headers, content='', timeout=30)
+		if response.status_code != 200:
+			debug_print(f'[DEBUG] auth/refresh: HTTP {response.status_code}, {_debug_json_summary(response)}')
+			return None
+		payload = response.json()
+		data = payload.get('data')
+		access_token = data.get('access_token') if isinstance(data, dict) else None
+		if not access_token:
+			debug_print(f'[DEBUG] auth/refresh: {_debug_json_summary(response)}')
+			return None
+		print('[AUTH] Refreshed dashboard access token')
+		return access_token
 	except Exception as e:
 		debug_print(f'[DEBUG] auth/refresh: ERROR {type(e).__name__}')
+		return None
+
+
+def resolve_auth_headers(
+	client,
+	base_headers: dict,
+	user_info_url: str,
+	domain: str,
+	account: AccountConfig,
+	all_cookies: dict,
+) -> tuple[dict, dict | None]:
+	"""按 direct token → refresh token → legacy session 的顺序选择可用鉴权头。"""
+	candidates: list[tuple[str, dict]] = []
+
+	if account.authorization:
+		candidates.append(('configured access token', {'Authorization': _normalize_authorization(account.authorization)}))
+
+	refresh_cookie = account.refresh_token or all_cookies.get('new_api_refresh')
+	if refresh_cookie:
+		access_token = refresh_dashboard_access_token(client, base_headers, domain, refresh_cookie)
+		if access_token:
+			candidates.append(('refreshed access token', {'Authorization': f'Bearer {access_token}'}))
+
+	candidates.append(('legacy session cookies', {}))
+
+	last_info = None
+	for label, extra in candidates:
+		candidate_headers = {**base_headers, **extra}
+		user_info = get_user_info(client, candidate_headers, user_info_url)
+		if user_info and user_info.get('success'):
+			print(f'[AUTH] Authentication verified via {label}')
+			return candidate_headers, user_info
+		last_info = user_info or last_info
+		if extra:
+			debug_print(f'[DEBUG] Authentication candidate "{label}" failed')
+
+	return base_headers, last_info
 
 
 async def prepare_cookies(account_name: str, provider_config, user_cookies: dict) -> dict | None:
@@ -681,12 +711,18 @@ def run_check_in_requests(
 				headers[provider_config.api_user_key] = api_user
 
 			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
-			user_info_before = get_user_info(client, headers, user_info_url)
+			headers, user_info_before = resolve_auth_headers(
+				client,
+				headers,
+				user_info_url,
+				provider_config.domain,
+				account,
+				all_cookies,
+			)
 			if user_info_before and user_info_before.get('success'):
 				print(user_info_before['display'])
 			elif user_info_before:
 				print(user_info_before.get('error', 'Unknown error'))
-				debug_probe_auth(client, headers, provider_config.domain, all_cookies.get('session'))
 
 			if provider_config.needs_manual_check_in():
 				outcome = execute_check_in(client, account_name, provider_config, headers)

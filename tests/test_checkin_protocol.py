@@ -3,8 +3,8 @@ from typing import Literal
 import httpx
 import pytest
 
-from checkin import execute_check_in, execute_newapi_checkin
-from utils.config import AppConfig, ProviderConfig
+from checkin import execute_check_in, execute_newapi_checkin, resolve_auth_headers
+from utils.config import AccountConfig, AppConfig, ProviderConfig
 
 
 def make_provider(
@@ -173,3 +173,50 @@ def test_legacy_protocol_posts_directly_without_status_precheck(mocker):
 	assert outcome.protocol == 'legacy'
 	client.get.assert_not_called()
 	client.post.assert_called_once()
+
+
+def user_info_response() -> httpx.Response:
+	return httpx.Response(200, json={'success': True, 'data': {'quota': 0, 'used_quota': 0}})
+
+
+def test_resolve_auth_headers_uses_configured_token(mocker):
+	client = mocker.Mock()
+	client.get.return_value = user_info_response()
+	account = AccountConfig(cookies={}, authorization='jwt-token')
+
+	headers, info = resolve_auth_headers(
+		client, {}, 'https://anyrouter.top/api/user/self', 'https://anyrouter.top', account, {}
+	)
+
+	assert headers['Authorization'] == 'Bearer jwt-token'
+	assert info['success'] is True
+	client.post.assert_not_called()
+
+
+def test_resolve_auth_headers_refreshes_dashboard_token(mocker):
+	client = mocker.Mock()
+	client.post.return_value = httpx.Response(200, json={'success': True, 'data': {'access_token': 'fresh-jwt'}})
+	client.get.return_value = user_info_response()
+	account = AccountConfig(cookies={}, refresh_token='refresh-cookie')
+
+	headers, info = resolve_auth_headers(
+		client, {}, 'https://anyrouter.top/api/user/self', 'https://anyrouter.top', account, {}
+	)
+
+	assert headers['Authorization'] == 'Bearer fresh-jwt'
+	assert info['success'] is True
+	client.cookies.set.assert_called_once_with('new_api_refresh', 'refresh-cookie')
+
+
+def test_resolve_auth_headers_falls_back_to_legacy_session(mocker):
+	client = mocker.Mock()
+	client.get.return_value = user_info_response()
+	account = AccountConfig(cookies={'session': 'legacy-session'})
+
+	headers, info = resolve_auth_headers(
+		client, {}, 'https://anyrouter.top/api/user/self', 'https://anyrouter.top', account, {'session': 'legacy-session'}
+	)
+
+	assert 'Authorization' not in headers
+	assert info['success'] is True
+	client.post.assert_not_called()

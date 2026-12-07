@@ -80,8 +80,10 @@
 
 **字段说明**：
 
-- `email` + `password`：推荐的浏览器登录方式，登录成功后会自动获取 cookies 与用户标识
-- `cookies`：兼容旧版的 session cookies 登录方式
+- `email` + `password`：推荐的浏览器登录方式，登录成功后会自动获取 cookies 与用户标识；新版站点还会用 `new_api_refresh` 自动刷新 `Authorization` 访问令牌
+- `cookies`：兼容旧版的 session cookies 登录方式；新版可写 `{"new_api_refresh":"..."}`，脚本会自动调用 `/api/user/auth/refresh`
+- `authorization` / `access_token` (可选)：直接配置新版 dashboard 访问令牌（短期 JWT，通常 15 分钟），适合临时验证
+- `refresh_token` / `new_api_refresh` (可选)：单独配置新版刷新 Cookie，效果等同于把它放进 `cookies`
 - `api_user`：session cookies 登录时用于请求头的 new-api-user 参数；邮箱密码登录可省略
 - `provider` (可选)：指定使用的服务商，默认为 `anyrouter`
 - `name` (可选)：自定义账号显示名称，用于通知和日志中标识账号
@@ -101,6 +103,8 @@
 通过 F12 工具，切到 Network 面板，可以过滤下，只要 Fetch/XHR，找到带 `New-Api-User`，这个值正常是 5 位数，如果是负数或者个位数，正常是未登录。
 
 ![获取 api_user](./assets/request-api-user.png)
+
+> **新版站点鉴权变化**：若 `/api/user/self` 返回 `AUTH_UNAUTHORIZED / invalid access token`，说明站点已不再接受 `session` Cookie，需要 `Authorization` 访问令牌。优先改用 `email` + `password` 登录；若手动配置，请在 Network 面板复制请求头 `Authorization`（短期 JWT），或在 Application 面板复制 `new_api_refresh` Cookie。注意刷新接口可能轮换 `new_api_refresh`，长期定时任务建议使用邮箱密码方式。
 
 ### 5. 启用 GitHub Actions
 
