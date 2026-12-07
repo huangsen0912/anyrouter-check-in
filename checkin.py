@@ -300,6 +300,62 @@ def get_user_info(client, headers, user_info_url: str):
 		return {'success': False, 'error': f'Failed to get user info: {str(e)[:50]}...'}
 
 
+def _debug_json_summary(response) -> dict:
+	"""提取脱敏的 JSON 响应摘要，避免把令牌写入日志。"""
+	try:
+		payload = response.json()
+	except Exception:
+		return {'body_prefix': response.text[:120]}
+
+	summary = {
+		'success': payload.get('success'),
+		'code': payload.get('code'),
+		'message': payload.get('message') or payload.get('msg'),
+	}
+	data = payload.get('data')
+	if isinstance(data, dict):
+		summary['data_keys'] = sorted(data.keys())
+		user = data.get('user')
+		if isinstance(user, dict) and user.get('id') is not None:
+			summary['user_id'] = user.get('id')
+	return summary
+
+
+def debug_probe_auth(client, headers: dict, base_url: str, session_token: str | None) -> None:
+	"""调试模式下探测新版 new-api 的 Authorization / refresh 鉴权路径。"""
+	if not is_debug_enabled() or not session_token:
+		return
+
+	debug_print('[DEBUG] Probing Authorization variants')
+	for label, auth_value in (
+		('raw-session', session_token),
+		('bearer-session', f'Bearer {session_token}'),
+	):
+		probe_headers = {**headers, 'Authorization': auth_value}
+		try:
+			response = client.get(f'{base_url}/api/user/self', headers=probe_headers, timeout=30)
+			debug_print(f'[DEBUG] Authorization {label}: {_debug_json_summary(response)}')
+		except Exception as e:
+			debug_print(f'[DEBUG] Authorization {label}: ERROR {type(e).__name__}')
+
+	refresh_headers = {**headers, 'Content-Type': 'application/json'}
+	try:
+		response = client.post(f'{base_url}/api/user/auth/refresh', headers=refresh_headers, content='', timeout=30)
+		debug_print(f'[DEBUG] auth/refresh: HTTP {response.status_code}, {_debug_json_summary(response)}')
+		access_token = None
+		try:
+			data = response.json().get('data')
+			access_token = data.get('access_token') if isinstance(data, dict) else None
+		except Exception:
+			pass
+		if access_token:
+			probe_headers = {**headers, 'Authorization': f'Bearer {access_token}'}
+			verified = client.get(f'{base_url}/api/user/self', headers=probe_headers, timeout=30)
+			debug_print(f'[DEBUG] refreshed access token: HTTP {verified.status_code}, {_debug_json_summary(verified)}')
+	except Exception as e:
+		debug_print(f'[DEBUG] auth/refresh: ERROR {type(e).__name__}')
+
+
 async def prepare_cookies(account_name: str, provider_config, user_cookies: dict) -> dict | None:
 	"""准备请求所需的 cookies（可能包含 WAF cookies）"""
 	waf_cookies = {}
@@ -629,6 +685,7 @@ def run_check_in_requests(
 				print(user_info_before['display'])
 			elif user_info_before:
 				print(user_info_before.get('error', 'Unknown error'))
+				debug_probe_auth(client, headers, provider_config.domain, all_cookies.get('session'))
 
 			if provider_config.needs_manual_check_in():
 				outcome = execute_check_in(client, account_name, provider_config, headers)
